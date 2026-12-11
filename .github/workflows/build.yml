@@ -1,0 +1,76 @@
+# 线上编译 pliers 的可执行文件，本地不用装 Rust 工具链。
+#
+# 产物：pliers-x86_64-linux-gnu.tar.zst（里面是 bin/pliers 和 bin/pliers-dict）
+# 触发：
+#   git tag v0.4.1 && git push origin v0.4.1   -> 编完自动挂到 Release
+#   Actions 页面 -> 构建 -> Run workflow        -> 只出 artifact，不发 Release
+#
+# 基线选择：ubuntu-22.04（glibc 2.35）。本机 Arch 是 glibc 2.44，向下兼容，
+# 直接能跑；反过来在 Arch 容器里编出来的东西只能 Arch 自己用。
+name: 构建
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write # tag 触发时要发 Release
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      # .cargo/config.toml 指定 linker=clang + lld，少了就链接失败。
+      # libxkbcommon / libwayland 是链接期必需（README 里提到的那条
+      # libxkbcommon.so.0 报错就是少了运行期的库，Arch 自带，不用担心）。
+      # bindgen 要 libclang；zstd 用来打包。
+      - name: 系统依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config clang lld libclang-dev libxkbcommon-dev libwayland-dev zstd
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: 缓存 cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: build-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: 编译
+        run: cargo build --release --locked --workspace
+
+      - name: 打包并自检
+        run: |
+          set -eu
+          mkdir -p dist/bin
+          install -m755 target/release/pliers dist/bin/pliers
+          install -m755 target/release/pliers-dict dist/bin/pliers-dict
+          echo '--- 版本'
+          dist/bin/pliers --version
+          echo '--- 动态库依赖（Arch 上要能找到这些 soname）'
+          ldd dist/bin/pliers
+          echo '--- 需要的最高 glibc 符号版本'
+          objdump -T dist/bin/pliers dist/bin/pliers-dict \
+            | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1
+          tar --zstd -cf dist/pliers-x86_64-linux-gnu.tar.zst -C dist bin
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pliers-x86_64-linux-gnu
+          path: dist/pliers-x86_64-linux-gnu.tar.zst
+
+      - name: 发 Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/pliers-x86_64-linux-gnu.tar.zst \
+            --title "$GITHUB_REF_NAME" --generate-notes
